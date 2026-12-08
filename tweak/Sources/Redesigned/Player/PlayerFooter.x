@@ -10,8 +10,10 @@
 // Both draw the Music app's glyphs, AirPlay audio and a bulleted list (issue #109): a stand-in inside each of
 // Spotify's glyph views, so it is hidden, faded and pulsed with Spotify's own, while Spotify's drawing goes
 // clear at its source. Connect's glyph is an image Spotify draws the color into: each new one is read once for
-// that color, so a device in use still lights it in the accent (or the cover's, PlayerCoverAccent.x), and is
-// swapped for a clear image of its size. The queue's is an SPTEncoreIconView: its foreground colors are kept
+// that color, and is swapped for a clear image of its size. With Color the device button (SGRKeyPlayerLitDevice, on
+// by default), a lit glyph lights in the accent (or the cover's, PlayerCoverAccent.x); when switched off, the stand-in
+// stays the uniform footer color like Apple Music's route button.
+// The queue's is an SPTEncoreIconView: its foreground colors are kept
 // for the stand-in and Spotify's drawn clear.
 // Connect's glyph follows what the audio plays through, as the Music app's route button does: the system's own name for
 // the active route (fetchAppleRouteSymbol, which asks in Apple's order: Shared Audio, the phone's speaker, then the devices),
@@ -38,6 +40,8 @@
 #import "Headers/SPTEncoreIconView.h"
 #import "Player.h"
 #import "Shared/Navigation/TabIcons.h"
+#import "Shared/Navigation/Links.h"
+#import "Shared/Player/PlayerState.h"
 #import <AVFoundation/AVFoundation.h>
 #import <objc/message.h>
 
@@ -151,12 +155,22 @@ UIView *SGRPlayerEncoreGlyphIn(SGRGlyphButton *button, NSString *name) {
 
 #pragma mark - lyrics
 
+// The id of the podcast episode playing, nil for anything else. The Lyrics glyph opens its transcript instead:
+// Spotify's Read Along page (Transcript_ReadAlongImpl.ReadAlongViewController), the one the episode page's
+// Episode Transcript row pushes, at spotify:readalong:<id>.
+static NSString *playingEpisode(void) {
+    NSString *uri = SGURIString(SGPlayerState().track.URI), *prefix = @"spotify:episode:";
+    return [uri hasPrefix:prefix] && uri.length > prefix.length ? [uri substringFromIndex:prefix.length] : nil;
+}
+
 void SGRPlayerLyricsChanged(void) {
     SGRPlayerMotionLyricsChanged();
     SGRPlayerVisualiserUpdate();
     SGRGlyphButton *glyph = sg_lyricsGlyph;
     if (!glyph) return;
-    BOOL enabled = SGRPlayerLyricsAvailable() || SGRPlayerLyricsOpen(), open = SGRPlayerLyricsOpen();
+    BOOL episode = playingEpisode() != nil;
+    glyph.accessibilityLabel = glyph.largeContentTitle = episode ? @"Transcript" : @"Lyrics";
+    BOOL enabled = SGRPlayerLyricsAvailable() || SGRPlayerLyricsOpen() || episode, open = SGRPlayerLyricsOpen();
     BOOL wasOpen = [glyph.glyph.symbol isEqualToString:kLyricsSymbolOpen];
     if (glyph.enabled == enabled && wasOpen == open) return;
     // Lyrics turn up once the player has fetched them, well after the footer laid out: a fade, not a pop.
@@ -180,7 +194,13 @@ SGRGlyphButton *SGRPlayerLyricsGlyphIn(UIView *host) {
     if (!glyph) {
         glyph = [SGRGlyphButton buttonWithSymbol:kLyricsSymbol pointSize:kLyricsGlyphSize title:@"Lyrics"];
         glyph.glyph.tintColor = SGRSecondary();
-        glyph.onTap = ^{ SGRPlayerToggleLyrics(); };
+        glyph.onTap = ^{
+            NSString *episode = playingEpisode();
+            if (episode && !SGRPlayerLyricsOpen())
+                SGOpenSpotifyURI([NSURL URLWithString:[@"spotify:readalong:" stringByAppendingString:episode]]);
+            else SGRPlayerToggleLyrics();
+        };
+        SGRPlayerLyricsMenuWatch(glyph);
         objc_setAssociatedObject(host, &kLyricsGlyphKey, glyph, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (glyph.superview != host) [host addSubview:glyph];
@@ -203,7 +223,7 @@ SGRGlyphButton *SGRPlayerLyricsGlyphIn(UIView *host) {
 
 #pragma mark - the Music app's glyphs
 
-static char kStandInKey, kClearKey, kQueueActiveColorKey, kConnectLitKey, kConnectInkKey, kConnectNameKey;
+static char kStandInKey, kClearKey, kQueueActiveColorKey, kConnectLitKey, kConnectShownLitKey, kConnectInkKey, kConnectNameKey;
 
 // The Kit's glyph centered inside `drawn`: it takes `drawn`'s hidden, alpha and animations with it.
 static SGRGlyphView *standIn(UIView *drawn, NSString *symbol) {
@@ -364,9 +384,10 @@ static NSString *connectTargetSymbol(BOOL lit) {
 
 static void applyConnectSymbol(UIImageView *drawn, SGRGlyphView *glyph, BOOL lit, UIColor *ink, BOOL animated, BOOL forceRedraw) {
     if (!glyph) return;
+    BOOL showLit = lit && SGEnabled(SGRKeyPlayerLitDevice);
     NSString *target = connectTargetSymbol(lit);
-    BOOL wasLit = [objc_getAssociatedObject(drawn, &kConnectLitKey) boolValue];
-    if (!forceRedraw && lit == wasLit && [glyph.symbol isEqualToString:target] && glyph.image) return;
+    NSNumber *shownLit = objc_getAssociatedObject(drawn, &kConnectShownLitKey);
+    if (!forceRedraw && shownLit && showLit == shownLit.boolValue && [glyph.symbol isEqualToString:target] && glyph.image) return;
     UIImage *symbol = routeGlyph(target, glyph.preferredSymbolConfiguration);
     if (!symbol) {
         target = kConnectSymbol;
@@ -375,11 +396,14 @@ static void applyConnectSymbol(UIImageView *drawn, SGRGlyphView *glyph, BOOL lit
     if (!symbol) return;
     BOOL changed = ![glyph.symbol isEqualToString:target];
     UIImage *before = glyph.image;
+    objc_setAssociatedObject(drawn, &kConnectShownLitKey, @(showLit), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [glyph setSymbol:target animated:NO];   // the Kit sets a public symbol's image at once and clears the image for any other
-    if (lit) {
+    if (showLit) {
         glyph.image = litImage(glyph, symbol, ink ?: SGRPrimary());
         SGRPlayerPaintCover(glyph);
     } else {
+        UIColor *footerColor = SGRSecondary();
+        if (![glyph.tintColor isEqual:footerColor]) glyph.tintColor = footerColor;
         if (@available(iOS 17.0, *)) {
             if (changed && animated && glyph.window && !SGRReduceMotion()) {
                 glyph.image = before;   // the old glyph back, for the transition to replace
@@ -397,6 +421,10 @@ static void reapplyRouteSymbols(BOOL animated) {
         BOOL lit = [objc_getAssociatedObject(drawn, &kConnectLitKey) boolValue];
         applyConnectSymbol(drawn, glyph, lit, objc_getAssociatedObject(drawn, &kConnectInkKey), animated, NO);
     }
+}
+
+void SGRPlayerRefreshConnect(void) {
+    reapplyRouteSymbols(NO);
 }
 
 // The order Apple's own route buttons ask in (MediaControls' MRUNowPlayingController, outputDevicesSymbolName, in iOS 27.2; the
@@ -465,8 +493,8 @@ static void ensureRouteObserver(void) {
     });
 }
 
-// Spotify's new Connect glyph: its color onto the stand-in, drawn into the stand-in's image so Follow the cover
-// repaints it the way it did Spotify's, and a clear image of the same size in its place, so nothing moves.
+// Spotify's new Connect glyph: its color kept on the view so SGRKeyPlayerLitDevice can toggle at once and
+// connectTargetSymbol picks a remote device glyph, and a clear image of the same size in its place so nothing moves.
 static BOOL takeConnectImage(UIImageView *drawn) {
     UIImage *image = drawn.image;
     UIImage *clear = objc_getAssociatedObject(drawn, &kClearKey);
@@ -474,9 +502,9 @@ static BOOL takeConnectImage(UIImageView *drawn) {
     SGRGlyphView *glyph = objc_getAssociatedObject(drawn, &kStandInKey);
     UIColor *ink = inkOf(drawn, image);
     BOOL lit = SGRPlayerAccentLike(ink);
-    applyConnectSymbol(drawn, glyph, lit, ink, NO, YES);
     objc_setAssociatedObject(drawn, &kConnectLitKey, @(lit), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(drawn, &kConnectInkKey, ink, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    applyConnectSymbol(drawn, glyph, lit, ink, NO, YES);
     if (!clear || !CGSizeEqualToSize(clear.size, image.size) || clear.scale != image.scale) {
         UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
         format.scale = image.scale;
@@ -508,7 +536,7 @@ static void standInForConnect(UIImageView *drawn, NSString *connectName) {
     if (!handled && (!made || nameChanged)) {
         BOOL lit = [objc_getAssociatedObject(drawn, &kConnectLitKey) boolValue];
         UIColor *ink = objc_getAssociatedObject(drawn, &kConnectInkKey);
-        applyConnectSymbol(drawn, glyph, lit, ink, made && nameChanged, nameChanged && lit);
+        applyConnectSymbol(drawn, glyph, lit, ink, made && nameChanged, nameChanged && lit && SGEnabled(SGRKeyPlayerLitDevice));
     }
 }
 
@@ -692,7 +720,8 @@ void SGRPlayerLowerRow(UIView *row) {
     CGFloat middle = [stack convertPoint:row.center toView:player].y;
     CGFloat height = player.bounds.size.height;
     CGFloat target = height - MAX(window.safeAreaInsets.bottom + kRowAboveSafeArea, kRowMinBottom);
-    CGFloat move = MAX(0, round(target - middle));
+    // An iPad's player is a column that scrolls on to the cards: its row stays where Spotify puts it.
+    CGFloat move = row.traitCollection.horizontalSizeClass == UIUserInterfaceSizeClassRegular ? 0 : MAX(0, round(target - middle));
     CGAffineTransform down = CGAffineTransformMakeTranslation(0, move);
     if (!CGAffineTransformEqualToTransform(row.transform, down)) row.transform = down;
 
@@ -829,6 +858,52 @@ static char kGlyphSeenKey;
     SGRPlayerVolumeSliderSet(self);
 }
 %end
+
+%hook _TtC18Connect_VolumeImpl17VolumeServiceImpl
+- (id)provideVolumeImpl {
+    id volume = %orig;
+    SGRPlayerConnectVolumeProvided(volume);
+    return volume;
+}
+%end
+
+%hook _TtC18Connect_VolumeImpl10VolumeImpl
+- (void)add:(id)observer {
+    %orig;
+    SGRPlayerConnectVolumeProvided(self);
+}
+%end
+
+%hook _TtC18Connect_VolumeImpl21AggregatorEventSource
+- (void)aggregator:(id)aggregator didUpdateActiveConnectEntity:(id)entity {
+    %orig;
+    SGRPlayerConnectEntityChanged(aggregator, entity);
+}
+%end
+
+%hook _TtC20Connect_VolumeUXImpl21VolumeUXPresenterImpl
+- (void)systemVolumeChangedTo:(double)volume {
+    if (SGRPlayerConnectVolumeActive()) return;
+    %orig;
+}
+%end
+
+%hook _TtC20Connect_VolumeUXImpl28SmartControlVolumeController
+- (void)systemVolumeChangedTo:(double)volume {
+    if (SGRPlayerConnectVolumeActive()) return;
+    %orig;
+}
+%end
+
+%end
+
+%group RemoteVolumePopup
+%hook _TtC20Connect_VolumeUXImpl27RemoteVolumePopupController
+- (void)remoteMediaSessionVolumeDidChangeToValue:(double)volume {
+    if (SGRPlayerConnectVolumeActive()) return;
+    %orig;
+}
+%end
 %end
 
 %group ConnectAggregator
@@ -836,6 +911,7 @@ static char kGlyphSeenKey;
 - (id)provideConnectAggregatorLegacyAPI {
     id aggregator = %orig;
     sg_connectAggregator = aggregator;
+    if (SGRPlayerVolumeOn()) SGRPlayerConnectAggregatorProvided(aggregator);
     return aggregator;
 }
 %end
@@ -844,7 +920,21 @@ static char kGlyphSeenKey;
 %ctor {
     if (!SGRedesignedUI()) return;
     %init;
-    if (SGRPlayerVolumeOn()) %init(VolumeSlider);
+    if (SGRPlayerVolumeOn()) {
+        %init(VolumeSlider);
+        if (NSClassFromString(@"_TtC20Connect_VolumeUXImpl27RemoteVolumePopupController")) {
+            %init(RemoteVolumePopup);
+        }
+        SGRPlayerConnectVolumeInit();
+        SGRequireClasses(@[
+            @"_TtC18Connect_VolumeImpl10VolumeImpl",
+            @"_TtC18Connect_VolumeImpl17VolumeServiceImpl",
+            @"_TtC18Connect_VolumeImpl21AggregatorEventSource",
+            @"_TtC20Connect_VolumeUXImpl21VolumeUXPresenterImpl",
+            @"_TtC20Connect_VolumeUXImpl28SmartControlVolumeController",
+            @"_TtC22Connect_AggregatorImpl24ConnectAggregatorService",
+        ]);
+    }
     if (NSClassFromString(@"_TtC22Connect_AggregatorImpl24ConnectAggregatorService")) %init(ConnectAggregator);
     SGRequireClasses(@[@"_TtC20NowPlaying_ModesImpl18FooterElementsUnit", @"SPTEncoreIconView"]);
 }
