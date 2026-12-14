@@ -4,13 +4,11 @@
 //
 //     Speed, Pitch & Reverb   opens the sliders in a popover from the ⋯ (SGPlayerShowSpeedPitchPanel): speed,
 //                             pitch, reverb and Pitch follows speed, as on Spotify's sheet (issue #14)
-//     Show Fluid Artwork, Show Animated Artwork, Show Visualizer
-//                             a button for each of the two the background is not, while it is one of the
-//                             three, named for what it switches to
 //     Lyrics Source           a song's lyrics from another source than the one the order chose (issue #67), in a
 //                             popover from the ⋯ that asks every source and lists each as it answers
 //     Lyrics timing           this song's lyrics earlier or later than the Lyrics page's Delay has them, in steps
 //                             of 0.1 and 0.5 s that leave the menu open, shown only for a song with timed lyrics
+//     Download                Pixie's download of the song playing (Shared/Pixie), only while Pixie is loaded
 //
 // The item says under its name what is not as Spotify plays it, so the menu reads as a settings summary.
 #import "Core/SGCore.h"
@@ -20,6 +18,7 @@
 #import "Shared/Player/SpeedPitch.h"
 #import "Shared/Lyrics/Lyrics.h"
 #import "Shared/LyricsSources/LyricsSources.h"
+#import "Shared/Pixie/PixieDownloads.h"
 #import "Settings/SGPageStyle.h"
 #import "Player.h"
 
@@ -306,6 +305,29 @@ static UIMenu *lyricsTimingItem(UIContextMenuInteraction *hold) {
     return menu;
 }
 
+// Pixie's download of the song playing, when Pixie is in the IPA. Its result comes up in Pixie's banner.
+// It fills in once Pixie has looked up the song: a song already downloaded or downloading says so and is dimmed.
+static UIMenuElement *downloadItem(void) {
+    SPTPlayerTrack *track = SGPlayerState().track;
+    NSString *uri = SGURIString(track.URI), *title = track.trackTitle;
+    if (!SGPixieCanDownloadTrack(uri)) return nil;
+    return [UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
+        SGPixieReadTrackState(uri, 1, ^(SGPixieTrackState state) {
+            if (state == SGPixieTrackDownloaded || state == SGPixieTrackDownloading) {
+                BOOL done = state == SGPixieTrackDownloaded;
+                UIAction *shown = [UIAction actionWithTitle:done ? SGL(@"Downloaded") : SGL(@"Downloading…")
+                                                      image:symbol(done ? @"arrow.down.circle.fill" : @"arrow.down.circle.dotted")
+                                                 identifier:nil handler:^(__unused UIAction *action) {}];
+                shown.attributes = UIMenuElementAttributesDisabled;
+                completion(@[shown]);
+                return;
+            }
+            completion(@[[UIAction actionWithTitle:SGL(@"Download") image:symbol(@"arrow.down.circle") identifier:nil
+                                           handler:^(__unused UIAction *action) { SGPixieDownloadTrack(uri, title); }]]);
+        });
+    }];
+}
+
 static NSArray<UIMenuElement *> *playerItems(void) {
     NSMutableArray<UIMenuElement *> *items = [NSMutableArray arrayWithObject:soundMenu()];
     if (SGPlayerMenuOffersAnimatedArtwork()) {
@@ -328,6 +350,8 @@ static NSArray<UIMenuElement *> *playerItems(void) {
     if (lyrics) [items addObject:lyrics];
     UIMenu *timing = lyricsTimingItem(nil);
     if (timing) [items addObject:timing];
+    UIMenuElement *download = downloadItem();
+    if (download) [items addObject:download];
     return items;
 }
 
